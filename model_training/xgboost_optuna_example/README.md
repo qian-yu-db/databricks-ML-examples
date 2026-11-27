@@ -50,6 +50,9 @@ all 4 GPUs busy during the search. In this test, **approach 2 ran the fastest.**
 | `xgboost_optuna_approach_2.py` | Non-Spark XGBoost + Optuna `MlflowSparkStudy`, data **streamed from local NVMe** | N concurrent trials, one per GPU |
 | `xgboost_optuna_approach_3.py` | `xgboost.spark` (distributed) + Optuna in the driver | 1 trial at a time, across all N GPUs |
 
+A fourth notebook, `xgboost_optuna_serverless_gpu.py`, ports approach 2 to **serverless GPU
+(AI Runtime)** — see [Serverless GPU variant](#serverless-gpu-variant-ai-runtime) below.
+
 Approaches 1 and 2 maximize search *throughput* (more trials in flight); approach 3
 maximizes per-trial *capacity* and scalability. The rest of this README covers each in
 detail.
@@ -161,6 +164,40 @@ Trade-offs:
 Approaches 1 and 2 trade per-trial capacity for search throughput; approach 3 does the
 reverse. Start from the memory constraint (does one trial fit on one GPU?), then optimize
 for throughput.
+
+## Serverless GPU variant (AI Runtime)
+
+**New to AI Runtime? Start with `xgboost_optuna_serverless_gpu_cookbook.py`.** It runs the same
+pattern on the public [Covertype](https://archive.ics.uci.edu/dataset/31/covertype) dataset
+(581k rows, 54 features, 7 classes, ~75 MB): a one-time setup cell saves it as a UC table, then
+the notebook reads it via Spark Connect, tunes with one Optuna trial per GPU, retrains the best
+params on train+val, evaluates on test, registers to UC as `@champion`, and loads it back to
+predict. Everything fits in memory, so there is no staging or streaming. Set `CATALOG`/`SCHEMA`
+in the first cell; the setup step needs internet access and an existing
+`/Volumes/<catalog>/<schema>/data_examples` volume.
+
+The notebook below is the scaled-up version for data larger than a GPU's memory.
+
+`xgboost_optuna_serverless_gpu.py` covers the full flow — staging, multi-GPU Optuna search,
+final retrain, test evaluation, and Unity Catalog registration — on serverless GPU compute.
+
+AI Runtime reads Delta/parquet through Spark Connect but does not run Spark jobs on the GPU
+node, so `MlflowSparkStudy` (approaches 1–2) and `xgboost.spark` (approach 3) can't run there.
+The notebook instead:
+
+- Pulls the data through Spark Connect in `N_CHUNKS` hash-partitioned `toPandas()` queries and
+  stages train/val/test parquet on local disk. The same `xxhash64` bucket gives a reproducible
+  ~70/15/15 split.
+- Runs Optuna in the notebook process with `n_jobs = number of GPUs`. Each trial thread borrows
+  a GPU id from a queue, trains on `cuda:<id>`, frees its VRAM, and returns the id.
+- Reuses approach 2's parquet → cupy `DataIter` + `QuantileDMatrix` so data larger than VRAM
+  still fits.
+- Scores trials on val, retrains the best params on train+val, evaluates once on test, and
+  registers the booster to UC with the `champion` alias.
+
+Edit the configuration cell (`SOURCE_PATH`/`SOURCE_TABLE`, `STAGE_DIR`, `UC_MODEL_NAME`) before
+running. If the node's local disk is too small for the staged data, point `STAGE_DIR` at a UC
+Volume.
 
 ## GPU memory factors
 
